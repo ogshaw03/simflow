@@ -83,13 +83,168 @@ def remote_versions():
     return sorted(vers, key=version_key, reverse=True)
 
 
-def release_notes():
-    """{version: text} from the GitHub release pages (empty when none / offline)."""
+def releases():
+    """{version: {"body", "name", "date"}} of the GitHub release pages
+    (empty when none / offline).  date: "YYYY-MM-DD" of publication."""
     try:
         rels = json.loads(_get(API + "/releases?per_page=100").decode("utf-8"))
     except Exception:
         return {}
-    return {r.get("tag_name", "").lstrip("v"): (r.get("body") or "").strip() for r in rels if r.get("tag_name")}
+    out = {}
+    for r in rels:
+        tag = r.get("tag_name") or ""
+        if tag and not r.get("draft"):
+            out[tag.lstrip("v")] = {"body": (r.get("body") or "").strip(), "name": r.get("name") or "",
+                                    "date": (r.get("published_at") or "")[:10]}
+    return out
+
+
+def release_notes():
+    """{version: text} from the GitHub release pages (empty when none / offline)."""
+    return {v: d["body"] for v, d in releases().items()}
+
+
+# ---------------------------------------------------------------------------
+# change notes, shown like the GitHub release page (no Qt here: plain HTML)
+# ---------------------------------------------------------------------------
+MUTED = "#8b949e"
+LINK = "#58a6ff"
+BADGE = "background-color:#238636; color:#ffffff; font-weight:bold"
+_BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_TITLE = re.compile(r"^\S+\s+v\d+(\.\d+)*$")
+_MDLINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_URL = re.compile(r"https?://[^\s<>()（）「」、。]+")
+
+
+def _inline(text):
+    """One line of Markdown to HTML: `code`, **bold**, [links](url), bare URLs."""
+    import html
+    keep = []
+
+    def hold(s):
+        keep.append(s)
+        return "\x00%d\x00" % (len(keep) - 1)
+    text = re.sub(r"`([^`]+)`", lambda m: hold('<code style="background-color:#3b3f45">&nbsp;%s&nbsp;</code>'
+                                                % html.escape(m.group(1), quote=False)), text)
+    text = _MDLINK.sub(lambda m: hold('<a href="%s" style="color:%s">%s</a>'
+                                      % (html.escape(m.group(2)), LINK, html.escape(m.group(1), quote=False))), text)
+    text = _URL.sub(lambda m: hold('<a href="%s" style="color:%s">%s</a>'
+                                   % (html.escape(m.group(0)), LINK, html.escape(m.group(0), quote=False))), text)
+    text = html.escape(text, quote=False)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    return re.sub("\x00(\\d+)\x00", lambda m: keep[int(m.group(1))], text)
+
+
+def _blocks(text, skip_title=False):
+    """The notes as blocks: ("h", level, text), ("p", [lines]), ("ul", items)
+    with items [text, [child texts]].  Besides Markdown, the plain form of
+    the older notes is read: 「変更点」 and a short line right above a list
+    are headings."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    out = []
+    i, first = 0, True
+    while i < len(lines):
+        line = lines[i].rstrip()
+        if not line.strip():
+            i += 1
+            continue
+        if first and skip_title and _TITLE.match(line.strip()):      # 「SIMFLOW v0.1.5」: the title shows it
+            first = False
+            i += 1
+            continue
+        first = False
+        m = _HEADING.match(line)
+        b = _BULLET.match(line)
+        if m:
+            out.append(("h", len(m.group(1)), m.group(2)))
+            i += 1
+        elif b:
+            items = []
+            while i < len(lines):
+                cur = lines[i].rstrip()
+                b = _BULLET.match(cur)
+                if b and (len(b.group(1)) < 2 or not items):
+                    items.append([b.group(2), []])
+                elif b:
+                    items[-1][1].append(b.group(2))
+                elif cur.strip() and cur[:1].isspace():                # a wrapped line of the item above
+                    if items[-1][1]:
+                        items[-1][1][-1] += "\n" + cur.strip()
+                    else:
+                        items[-1][0] += "\n" + cur.strip()
+                else:
+                    break
+                i += 1
+            out.append(("ul", items))
+        else:
+            nxt = next((l for l in lines[i + 1:] if l.strip()), "")
+            if line.strip() == "変更点":
+                out.append(("h", 2, line.strip()))
+                i += 1
+            elif _BULLET.match(nxt) and not _BULLET.match(nxt).group(1) and len(line.strip()) <= 40 \
+                    and not line.strip().endswith(("。", ".", "：", ":")) and lines[i + 1].strip():
+                out.append(("h", 3, line.strip()))
+                i += 1
+            else:
+                para = []
+                while i < len(lines) and lines[i].strip() and not _HEADING.match(lines[i]) \
+                        and not _BULLET.match(lines[i]):
+                    para.append(lines[i].strip())
+                    i += 1
+                out.append(("p", para))
+    return out
+
+
+def _br(text):
+    return "<br>".join(_inline(t) for t in text.split("\n"))
+
+
+def notes_html(body, title=None, version=None, date=None, latest=False, footer=None):
+    """HTML of one release like its GitHub page: a large title, the 最新
+    badge / tag / date, then the notes (headings large, lists as lists)."""
+    import html
+    parts = []
+    if title:
+        parts.append('<h1 style="font-size:20px; margin-top:2px; margin-bottom:2px">%s</h1>' % html.escape(title))
+        sub = []
+        if latest:
+            sub.append('<span style="%s">&nbsp;最新&nbsp;</span>' % BADGE)
+        if version:
+            sub.append("v%s" % html.escape(version))
+        if date:
+            sub.append("%s 公開" % html.escape(date))
+        if sub:
+            parts.append('<p style="color:%s; margin-top:0px">%s</p>' % (MUTED, "&nbsp;&nbsp;".join(sub)))
+        parts.append("<hr>")
+    for blk in _blocks(body, skip_title=bool(title)):
+        if blk[0] == "h":
+            size = {1: 18, 2: 16}.get(blk[1], 14)
+            parts.append('<h%d style="font-size:%dpx; margin-top:14px; margin-bottom:4px">%s</h%d>'
+                         % (min(blk[1] + 1, 6), size, _inline(blk[2]), min(blk[1] + 1, 6)))
+            if blk[1] <= 2:
+                parts.append("<hr>")
+        elif blk[0] == "p":
+            parts.append('<p style="margin-top:4px; margin-bottom:6px">%s</p>' % _br("\n".join(blk[1])))
+        else:
+            lis = []
+            for text, kids in blk[1]:
+                sub = "".join('<li style="margin-bottom:2px">%s</li>' % _br(k) for k in kids)
+                lis.append('<li style="margin-bottom:4px">%s%s</li>' % (_br(text), "<ul>%s</ul>" % sub if sub else ""))
+            parts.append('<ul style="margin-top:2px; margin-bottom:6px">%s</ul>' % "".join(lis))
+    if footer:
+        parts.append('<p style="color:%s; margin-top:16px">%s</p>'
+                     % (MUTED, "<br>".join(html.escape(t) for t in footer.split("\n"))))
+    return "\n".join(parts)
+
+
+def notes_view():
+    """The read-only view the notes are shown in (links open in the browser)."""
+    from PySide6 import QtWidgets
+    view = QtWidgets.QTextBrowser()
+    view.setOpenExternalLinks(True)
+    view.document().setDocumentMargin(10)
+    return view
 
 
 NOTES_FILE = "変更点.txt"           # in each release folder (make_release.py writes it from CHANGELOG.md)
@@ -303,6 +458,39 @@ def _main_window():
     return wrapInstance(int(omui.MQtUtil.mainWindow()), QtWidgets.QWidget)
 
 
+def install_root(root, parent):
+    """install(root); a failure is shown on ``parent``.  Returns root, or None."""
+    from PySide6 import QtWidgets
+    try:
+        install(root)
+    except Exception as exc:
+        QtWidgets.QMessageBox.warning(parent, "SIMFLOW", "インストールできませんでした:\n%s" % exc)
+        return None
+    return root
+
+
+def download_and_install(version, parent):
+    """Download v<version> from GitHub (with the progress dialog) and install
+    it; a failure is shown on ``parent``.  Returns the folder, or None."""
+    from PySide6 import QtWidgets
+    bar = QtWidgets.QProgressDialog("v%s をダウンロードしています..." % version, None, 0, 100, parent)
+    bar.setWindowTitle("SIMFLOW")
+    bar.setMinimumDuration(0)
+
+    def progress(done, total):
+        bar.setValue(int(100.0 * done / total))
+        QtWidgets.QApplication.processEvents()
+    try:
+        try:
+            root = download(version, progress)
+        finally:
+            bar.close()
+    except Exception as exc:
+        QtWidgets.QMessageBox.warning(parent, "SIMFLOW", "インストールできませんでした:\n%s" % exc)
+        return None
+    return install_root(root, parent)
+
+
 def make_dialog(parent=None, remote=None, notes=None):
     """The 「SIMFLOW のインストール」 dialog.  ``remote`` / ``notes``: the
     GitHub versions / release notes (read from GitHub when None)."""
@@ -310,7 +498,7 @@ def make_dialog(parent=None, remote=None, notes=None):
 
     dlg = QtWidgets.QDialog(parent or _main_window())
     dlg.setWindowTitle("SIMFLOW のインストール")
-    dlg.resize(460, 420)
+    dlg.resize(540, 640)
     lay = QtWidgets.QVBoxLayout(dlg)
     current = installed_root()
     cur_ver = version_of(current) if current else None
@@ -322,10 +510,8 @@ def make_dialog(parent=None, remote=None, notes=None):
     lay.addWidget(QtWidgets.QLabel("入れるバージョンを選んでください。"))
     lst = QtWidgets.QListWidget()
     lay.addWidget(lst, 1)
-    info = QtWidgets.QPlainTextEdit()
-    info.setReadOnly(True)
-    info.setMaximumHeight(130)
-    lay.addWidget(info)
+    info = notes_view()
+    lay.addWidget(info, 3)
     error = ""
     if remote is None:
         try:
@@ -333,11 +519,13 @@ def make_dialog(parent=None, remote=None, notes=None):
         except Exception as exc:
             remote, error = [], str(exc)
     if notes is None:
-        notes = release_notes() if remote else {}
+        notes = releases() if remote else {}
+    # {version: text} (older callers) or {version: {"body", "date"}}
+    rels = {v: (d if isinstance(d, dict) else {"body": d}) for v, d in notes.items()}
 
-    def add(text, kind, value, note):
+    def add(text, kind, value, data):
         it = QtWidgets.QListWidgetItem(text)
-        it.setData(QtCore.Qt.UserRole, (kind, value, note))
+        it.setData(QtCore.Qt.UserRole, (kind, value, data))
         lst.addItem(it)
         return it
 
@@ -347,30 +535,37 @@ def make_dialog(parent=None, remote=None, notes=None):
     for i, v in enumerate(remote):
         tags = (["最新"] if i == 0 else []) + (["インストール済み"] if v == cur_ver and current
                                                and not is_dev(current) else [])
-        # the release page's text, else the folder's 変更点.txt (read when chosen)
-        add("v%s%s" % (v, ("（%s）" % "・".join(tags)) if tags else ""), "remote", v, notes.get(v) or None)
+        r = rels.get(v) or {}
+        # the release page's text, else the folder's 変更点.txt (read when chosen: body None)
+        add("v%s%s" % (v, ("（%s）" % "・".join(tags)) if tags else ""), "remote", v,
+            {"body": r.get("body") or None, "date": r.get("date"), "latest": i == 0})
     local = version_of(HERE)
     if local:
         tags = ["このファイルのフォルダ"] + (["開発用"] if is_dev(HERE) else []) + (["インストール済み"] if same(current, HERE) else [])
-        text = "ダウンロードせずに、このフォルダをそのまま使います:\n%s" % HERE
-        if local_notes(HERE):
-            text = local_notes(HERE) + "\n\n" + text
-        add("v%s（%s）" % (local, "・".join(tags)), "local", HERE, text)
+        add("v%s（%s）" % (local, "・".join(tags)), "local", HERE,
+            {"body": local_notes(HERE) or "（変更点の説明はありません）", "tags": "・".join(tags),
+             "footer": "ダウンロードせずに、このフォルダをそのまま使います:\n%s" % HERE})
     if not remote:
         msg = "GitHub のバージョンの一覧を読めませんでした。" + ("\n" + error if error else "")
-        it = add("（GitHub に接続できません）", "none", None, msg)
+        it = add("（GitHub に接続できません）", "none", None, {"body": msg})
         it.setFlags(QtCore.Qt.NoItemFlags)
 
     def show_notes(it, _prev=None):
         if it is None:
-            info.setPlainText("")
+            info.setHtml("")
             return
-        kind, value, note = it.data(QtCore.Qt.UserRole)
-        if note is None:
-            note = folder_notes(value) or "（変更点の説明はありません）"
-            note += "\n\nGitHub の v%s/ をダウンロードしてインストールします。" % value
-            it.setData(QtCore.Qt.UserRole, (kind, value, note))
-        info.setPlainText(note)
+        kind, value, data = it.data(QtCore.Qt.UserRole)
+        if kind == "remote":
+            if data["body"] is None:
+                data = dict(data, body=folder_notes(value) or "（変更点の説明はありません）")
+                it.setData(QtCore.Qt.UserRole, (kind, value, data))
+            info.setHtml(notes_html(data["body"], "SIMFLOW v%s" % value, value, data.get("date"), data.get("latest"),
+                                    "GitHub の v%s/ をダウンロードしてインストールします。" % value))
+        elif kind == "local":
+            info.setHtml(notes_html(data["body"], "SIMFLOW v%s" % version_of(value), "%s（%s）"
+                                    % (version_of(value), data["tags"]), footer=data["footer"]))
+        else:
+            info.setHtml(notes_html(data["body"]))
     lst.currentItemChanged.connect(show_notes)
     for i in range(lst.count()):
         if lst.item(i).flags() & QtCore.Qt.ItemIsEnabled:
@@ -394,26 +589,10 @@ def make_dialog(parent=None, remote=None, notes=None):
         if it is None or not (it.flags() & QtCore.Qt.ItemIsEnabled):
             return
         kind, value, _note = it.data(QtCore.Qt.UserRole)
-        root = value
-        try:
-            if kind == "remote":
-                bar = QtWidgets.QProgressDialog("v%s をダウンロードしています..." % value, None, 0, 100, dlg)
-                bar.setWindowTitle("SIMFLOW")
-                bar.setMinimumDuration(0)
-
-                def progress(done, total):
-                    bar.setValue(int(100.0 * done / total))
-                    QtWidgets.QApplication.processEvents()
-                try:
-                    root = download(value, progress)
-                finally:
-                    bar.close()
-            install(root)
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(dlg, "SIMFLOW", "インストールできませんでした:\n%s" % exc)
-            return
-        dlg.result_root = root
-        dlg.accept()
+        root = download_and_install(value, dlg) if kind == "remote" else install_root(value, dlg)
+        if root:
+            dlg.result_root = root
+            dlg.accept()
 
     def do_uninstall():
         if QtWidgets.QMessageBox.question(dlg, "SIMFLOW", "SIMFLOW をアンインストールしますか？\n"
@@ -433,6 +612,165 @@ def make_dialog(parent=None, remote=None, notes=None):
 
 def show_dialog(parent=None):
     return make_dialog(parent).exec()
+
+
+# ---------------------------------------------------------------------------
+# 「新しいバージョンがあります」: checked when the tool's panel opens
+# ---------------------------------------------------------------------------
+UPDATE_SKIP_VAR = "SIMFLOW_updateSkip"          # Maya optionVar: the version not to tell about
+UPDATE_DATE_VAR = "SIMFLOW_updateCheckDate"     # Maya optionVar: the day GitHub was last read
+UPDATE_MAX_NOTES = 5                            # versions whose notes the popup shows
+_KEEP = []                                      # open popups / running checks (kept from the GC)
+
+
+def newer_versions(current, remote):
+    """The GitHub versions above ``current``, newest first."""
+    if not current:
+        return []
+    return [v for v in remote if version_key(v) > version_key(current)]
+
+
+def _option(name, value=None):
+    import maya.cmds as cmds
+    if value is not None:
+        cmds.optionVar(stringValue=(name, value))
+        return value
+    return cmds.optionVar(query=name) if cmds.optionVar(exists=name) else ""
+
+
+def update_html(current, newer, rels):
+    """The popup's notes: every newer version like its release page, newest first."""
+    parts = []
+    for i, v in enumerate(newer[:UPDATE_MAX_NOTES]):
+        r = rels.get(v) or {}
+        parts.append(notes_html(r.get("body") or "（変更点の説明はありません）", "SIMFLOW v%s" % v, v,
+                                r.get("date"), i == 0))
+    if len(newer) > UPDATE_MAX_NOTES:
+        parts.append('<p style="color:%s">ほかに %d 個の版があります（「バージョン...」で見られます）。</p>'
+                     % (MUTED, len(newer) - UPDATE_MAX_NOTES))
+    return '<br>'.join(parts)
+
+
+def make_update_dialog(current, newer, rels, parent=None):
+    """「SIMFLOW の新しいバージョン」: not modal (the work goes on)."""
+    from PySide6 import QtCore, QtWidgets
+    latest = newer[0]
+    dlg = QtWidgets.QDialog(parent or _main_window())
+    dlg.setWindowTitle("SIMFLOW の新しいバージョン")
+    dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    dlg.resize(540, 600)
+    lay = QtWidgets.QVBoxLayout(dlg)
+    head = QtWidgets.QLabel("SIMFLOW の新しいバージョン <b>v%s</b> があります（いま使っているのは v%s）。"
+                            % (latest, current))
+    head.setWordWrap(True)
+    lay.addWidget(head)
+    view = notes_view()
+    view.setHtml(update_html(current, newer, rels))
+    lay.addWidget(view, 1)
+    lay.addWidget(QtWidgets.QLabel("「v%s をインストール」で、ダウンロードしてすぐ切り替えます"
+                                   "（ほかの版は「バージョン...」から）。" % latest))
+    row = QtWidgets.QHBoxLayout()
+    b_skip = QtWidgets.QPushButton("この版は知らせない")
+    b_later = QtWidgets.QPushButton("あとで")
+    b_open = QtWidgets.QPushButton("バージョン...")
+    b_install = QtWidgets.QPushButton("v%s をインストール" % latest)
+    b_install.setDefault(True)
+    row.addWidget(b_skip)
+    row.addStretch(1)
+    row.addWidget(b_later)
+    row.addWidget(b_open)
+    row.addWidget(b_install)
+    lay.addLayout(row)
+
+    def skip():
+        _option(UPDATE_SKIP_VAR, latest)
+        dlg.reject()
+
+    def open_versions():
+        import maya.utils
+        dlg.accept()
+        maya.utils.executeDeferred(show_dialog)
+    def install_latest():
+        # installing closes the tool's panel and opens it again with the new version
+        for b in (b_skip, b_later, b_open, b_install):
+            b.setEnabled(False)
+        root = download_and_install(latest, dlg)
+        if root:
+            dlg.accept()
+        else:                                  # failed (shown): the popup stays
+            for b in (b_skip, b_later, b_open, b_install):
+                b.setEnabled(True)
+    b_skip.clicked.connect(skip)
+    b_later.clicked.connect(dlg.reject)
+    b_open.clicked.connect(open_versions)
+    b_install.clicked.connect(install_latest)
+    dlg.view, dlg.skip_button, dlg.later_button, dlg.open_button = view, b_skip, b_later, b_open
+    dlg.install_button = b_install
+    return dlg
+
+
+def _fetch_update():
+    """(GitHub versions, release data) with the notes of the newer versions
+    that have no release page (read here: on the thread)."""
+    remote = remote_versions()
+    rels = releases()
+    for v in newer_versions(version_of(HERE), remote)[:UPDATE_MAX_NOTES]:
+        if not (rels.get(v) or {}).get("body"):
+            rels[v] = dict(rels.get(v) or {}, body=folder_notes(v))
+    return remote, rels
+
+
+def check_for_update(force=False, fetch=None, on_done=None, parent=None):
+    """When the tool opens: if GitHub has a version newer than this one, show
+    「SIMFLOW の新しいバージョン」.  Nothing for the development version, at
+    most once a day, nothing for a version chosen 「この版は知らせない」
+    (``force``: always).  GitHub is read on a thread, so Maya never waits;
+    offline / slow: nothing is shown.  ``on_done(dialog or None)`` is called
+    at the end (for checks).  Returns False when it did not look."""
+    import datetime
+    import threading
+    from PySide6 import QtCore
+    current = version_of(HERE)
+    today = datetime.date.today().isoformat()
+    if not force and (is_dev(HERE) or not current or _option(UPDATE_DATE_VAR) == today):
+        return False
+    box = {}
+
+    def work():
+        try:
+            box["data"] = (fetch or _fetch_update)()
+        except Exception as exc:
+            box["error"] = exc
+    th = threading.Thread(target=work, name="SIMFLOW-update-check", daemon=True)
+    timer = QtCore.QTimer(parent or _main_window())
+    started = datetime.datetime.now()
+    _KEEP.append(timer)
+
+    def poll():
+        late = (datetime.datetime.now() - started).total_seconds() > 3 * TIMEOUT
+        if th.is_alive() and not late:
+            return
+        timer.stop()
+        _KEEP.remove(timer)
+        timer.deleteLater()
+        dlg = None
+        if "data" in box:
+            _option(UPDATE_DATE_VAR, today)
+            remote, rels = box["data"]
+            newer = newer_versions(current, remote)
+            if newer and (force or _option(UPDATE_SKIP_VAR) != newer[0]):
+                dlg = make_update_dialog(current, newer, rels, parent)
+                dlg.finished.connect(lambda *_: dlg in _KEEP and _KEEP.remove(dlg))
+                _KEEP.append(dlg)
+                dlg.show()
+        else:
+            print("[SIMFLOW] 新しいバージョンを確かめられませんでした: %s" % box.get("error", "時間切れ"))
+        if on_done:
+            on_done(dlg)
+    timer.timeout.connect(poll)
+    th.start()
+    timer.start(250)
+    return True
 
 
 def onMayaDroppedPythonFile(obj):
